@@ -72,7 +72,7 @@ jobs:
           . venv/bin/activate
           pip install -q Pillow
           cd sloop
-          ./build.sh --release 2.9
+          sh build.sh -- release 2.9
           python3 web/make_site.py build/felucca-2.9.fwsc 2.9 ../site
       - uses: actions/upload-artifact@v4
         with:
