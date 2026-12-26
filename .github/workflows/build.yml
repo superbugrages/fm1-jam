@@ -1,0 +1,85 @@
+name: Build my FM-1 firmware
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Get SLOOP and add the sweep
+        run: |
+          git clone https://github.com/isod89/sloop-fm1.git sloop
+          cd sloop
+          git checkout -q bac9c05ea7627449405aa10e48da21d75b6c8c56
+          cat > ../sweep.patch <<'PATCH_END'
+          diff --git a/firmware/src/punch.c b/firmware/src/punch.c
+          index 4149e17..ed49180 100644
+          --- a/firmware/src/punch.c
+          +++ b/firmware/src/punch.c
+          @@ -16,7 +16,7 @@ enum { PX_LOOP4, PX_LOOP8, PX_LOOP16, PX_LOOP32, PX_STUT, PX_REV, PX_STOP, PX_HA
+                  PX_KLOW, PX_KMID, PX_KHIGH, PX_RWD, PX_OCT, PX_FLANGE, PX_PAN, PX_FREEZE, PX_LOOP8T, PX_MONO, PX_FADE };
+           static const char *const PUNCH_NAME[PUNCH_NFX] = {
+               "LOOP 4", "LOOP 8", "LOOP 16", "LOOP 32", "STUTTER", "REVERSE", "STOP", "HALF",
+          -    "LOW", "HIGH", "PHONE", "CRUSH", "ALIAS", "GATE", "ECHO", "WOBBLE",
+          +    "SWEEP", "HIGH", "PHONE", "CRUSH", "ALIAS", "GATE", "ECHO", "WOBBLE",
+               "KILL LOW", "KILL MID", "KILL HIGH", "REWIND", "OCT UP", "FLANGER", "AUTO-PAN", "FREEZE", "LOOP 8T", "MONO",
+               "FADE OUT"};
+           #define PX_OCT_W 2048u                    /* OCT UP: the window of its two read taps (46 ms) */
+          @@ -273,8 +273,12 @@ static void punch_process(int32_t *l, int32_t *r, uint32_t n)
+                   punch.gp = (song.playing ? clk_samples() : punch.t) % step;
+               {   /* filter sweeps: per block */
+                   int32_t fx = punch.cur;
+          -        if (fx == PX_LPF && punch.g > 0)
+          -            punch.cut = punch.cut > (34 << 8) ? punch.cut - 96 : 34 << 8;   /* closes over ~1 s */
+          +        if (fx == PX_LPF && punch.g > 0) {              /* SWEEP: a bar closing, a bar opening, while held */
+          +            uint32_t half = 4u * beat_samples();
+          +            uint32_t pos = punch.t % (2u * half);
+          +            uint32_t tri = pos < half ? pos : 2u * half - pos;      /* 0 open .. half closed */
+          +            punch.cut = (127 << 8) - (int32_t)((uint64_t)tri * (93u << 8) / half);
+          +        }
+                   if (fx == PX_HPF && punch.g > 0)
+                       punch.cut = punch.cut > (88 << 8) ? punch.cut - 64 : 88 << 8;
+                   if (fx >= PX_KLOW && fx <= PX_KHIGH) {
+          diff --git a/firmware/src/ui_layers.c b/firmware/src/ui_layers.c
+          index e629aa3..2fe585a 100644
+          --- a/firmware/src/ui_layers.c
+          +++ b/firmware/src/ui_layers.c
+          @@ -728,7 +728,7 @@ UI_SMALL static void layer_screen_draw(void)
+                           sizeof sub);
+                   for (i = 0; i < PUNCH_NFX; i++) {
+                       static const char *const PSHORT[PUNCH_NFX] = {"loop 4", "loop 8", "loop16", "loop32", "stutt", "rev", "stop",
+          -                                                          "half", "low", "high", "phone", "crush", "alias", "gate", "echo",
+          +                                                          "half", "sweep", "high", "phone", "crush", "alias", "gate", "echo",
+                                                                     "wobble", "k low", "k mid", "k high", "rewind", "oct up", "flange",
+                                                                     "pan", "freeze", "loop8t", "mono", "fade"};
+                       int on = punch.req == (int8_t)i, black = i >= 16u;
+          PATCH_END
+          git apply ../sweep.patch
+      - name: Get the chip compiler and support files
+        run: |
+          sh sloop/tools/get_toolchain.sh
+          git clone --depth 1 --branch AC79NN_SDK_V1.2.1_2023-12-13 https://gitee.com/Jieli-Tech/fw-AC79_AIoT_SDK.git "$HOME/fw-AC79_AIoT_SDK"
+      - name: Build the firmware and the install page
+        run: |
+          python3 -m venv venv
+          . venv/bin/activate
+          pip install -q Pillow
+          cd sloop
+          ./build.sh --release 2.9
+          python3 web/make_site.py build/felucca-2.9.fwsc 2.9 ../site
+      - uses: actions/upload-artifact@v4
+        with:
+          name: my-fm1-firmware
+          path: sloop/build/felucca-2.9.fwsc
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4
