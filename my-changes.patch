@@ -1,0 +1,913 @@
+diff --git a/firmware/src/fx.c b/firmware/src/fx.c
+index 75fc88c..d02e174 100644
+--- a/firmware/src/fx.c
++++ b/firmware/src/fx.c
+@@ -667,6 +667,7 @@ static void mix_part(track_t *t, uint32_t n, mixacc_t *mx, int32_t *b)   /* into
+     mix_part_run(t, n, mx, b);
+     memcpy(t->p, pn, sizeof pnew[0]);
+ }
++#include "rise.c"            /* RISE (held: the build and drop) and the bass GRIT */
+ static void mix_part_run(track_t *t, uint32_t n, mixacc_t *mx, int32_t *b)
+ {
+     uint32_t i;
+@@ -707,6 +708,8 @@ static void mix_part_run(track_t *t, uint32_t n, mixacc_t *mx, int32_t *b)
+             if (djf_block(f, t->p[P_TFLT], &fc, tflt_reso()))
+                 tflt_run(f, &fc, b, n, 0);
+         }
++        if (t == &trk[0])
++            grit_bass(b, n);
+         int32_t lvl0, dl, gl0, dgl, gr0, dgr;          /* (2.7) LEVEL (and a new sound's trim) and PAN glide (drums.c
+                                                          * mix_glide), ramped sample by sample inside the block */
+         if (!t->mix_on)
+@@ -1187,6 +1190,7 @@ static void mix_block(int32_t *out, uint32_t n)
+         thr_rev = (q & 1u) ? (thr_rev + 1928 > 32767 ? 32767 : thr_rev + 1928) : (thr_rev > 1928 ? thr_rev - 1928 : 0);
+         thr_dly = (q & 2u) ? (thr_dly + 1928 > 32767 ? 32767 : thr_dly + 1928) : (thr_dly > 1928 ? thr_dly - 1928 : 0);
+     }
++    rise_block();
+     events_block(n);
+     duck_block(n * (uint32_t)song.g[G_BPM]);
+     c1 = cpu1_on() ? units_split() : 0;                 /* core 1's units this block */
+@@ -1224,6 +1228,7 @@ static void mix_block(int32_t *out, uint32_t n)
+         mix_r[i] += wet_r[i];
+     }
+     dust_process(mix_l, mix_r, n);
++    rise_master(mix_l, mix_r, n);
+     punch_process(mix_l, mix_r, n);
+     djf_process(mix_l, mix_r, n);
+     m1 = (int32_t)song.master_q12;
+diff --git a/firmware/src/jam.c b/firmware/src/jam.c
+new file mode 100644
+index 0000000..df8c031
+--- /dev/null
++++ b/firmware/src/jam.c
+@@ -0,0 +1,285 @@
++/* SPDX-License-Identifier: GPL-3.0-only */
++/* JAM (SAVE layer): variations A..D of one part at a time, the other parts left as they are.
++ * Part 0 = bass (track 1), part 1 = pad (track 3). Variation X lives in that track of section X,
++ * so it is written to flash by sections_flush like any live section (stopped and quiet).
++ * Leaving a variation keeps it. An empty one (no notes) starts as a copy of the line playing. */
++#define JAM_PARTS 2u
++static const uint8_t JAM_TRK[JAM_PARTS] = {0, 2};
++static int8_t jam_cur[JAM_PARTS] = {-1, -1};            /* the variation on the track, -1: not known yet */
++static volatile int8_t jam_req[JAM_PARTS] = {-1, -1};   /* asked for: applied on the next bar */
++static proj_trk_t jam_bak[JAM_PARTS];   /* UNDO: the line as picked */
++static uint8_t jam_bak_ok;
++
++static void jam_forget(void)                            /* the whole loop was replaced, or stopped */
++{
++    uint32_t p;
++    for (p = 0; p < JAM_PARTS; p++) {
++        jam_cur[p] = -1;
++        jam_req[p] = -1;
++    }
++    jam_bak_ok = 0;
++}
++static int jam_has_notes(const step_t *s)
++{
++    uint32_t i;
++    for (i = 0; i < NSTEP; i++)
++        if (s[i].n && s[i].time == ST_NOTE)
++            return 1;
++    return 0;
++}
++static int jam_filled(uint32_t p, uint32_t v)
++{
++    return proj_ok(&proj_slot[v]) && jam_has_notes(proj_slot[v].t[JAM_TRK[p]].step);
++}
++static void jam_capture(proj_trk_t *d, uint32_t k)      /* track k as a project keeps it */
++{
++    uint32_t i;
++    memset(d, 0, sizeof *d);
++    for (i = 0; i < P_COUNT; i++)
++        pt_set(d, i, trk[k].p[i]);
++    d->engine = trk[k].eng_req;
++    d->preset = trk[k].preset;
++    memcpy(d->step, trk[k].step, sizeof trk[k].step);
++    for (i = 0; i < NSTEP; i++)
++        pt_set_mf(d, i, trk[k].micro[i], (uint32_t)trk[k].fill[i / 4u] >> (2u * (i % 4u)));
++    memcpy(d->lock, trk[k].lock, sizeof trk[k].lock);
++}
++/* put a stored line on track k (the other tracks untouched). The mix (level, pan, mute) stays as it is.
++ * The audio ISR must not run meanwhile */
++static void jam_put(const proj_trk_t *s, uint32_t k)
++{
++    track_t *t = &trk[k];
++    int16_t lvl = t->p[P_LEVEL], pan = t->p[P_PAN], mute = t->p[P_MUTE];
++    seq_release(t);
++    kh_release(t);
++    trk_all_off(t);
++    t->nheld = t->arp_phys = t->arp_note = t->rh_n = t->rskip_n = 0;
++    t->arp_ch[0] = t->arp_ch[1] = t->arp_ch[2] = 0;
++    proj_apply_track(s, k, 1);
++    t->p[P_LEVEL] = lvl;
++    t->p[P_PAN] = pan;
++    t->p[P_MUTE] = mute;
++    t->seq_abs = SEQ_NONE;                              /* it joins on the grid, in step with the others */
++    song.rec &= (uint8_t)~(1u << k);                    /* a take does not run on into another line */
++    if (undo.trk == k)
++        undo.valid = 0;                                 /* (EDIT + OCT- belongs to the line left) */
++    sync_reload = 1;
++    ui.force = 1;
++}
++static void jam_store(uint32_t p, uint32_t v)           /* the track's line into variation v */
++{
++    uint32_t k = JAM_TRK[p];
++    project_t *q = &proj_slot[v];
++    if (!proj_ok(q)) {                                  /* a new section: the other part's line stays empty */
++        uint32_t o = JAM_TRK[p ^ 1u];
++        proj_capture(q);
++        memset(q->t[o].step, 0, sizeof q->t[o].step);
++    }
++    jam_capture(&q->t[k], k);
++    q->sum = proj_sum(q);
++    sec_dirty |= (uint8_t)(1u << v);
++}
++static void jam_find(uint32_t p)                        /* after power-on or a load: which variation is this? */
++{
++    uint32_t v, k = JAM_TRK[p];
++    if (jam_cur[p] >= 0 || !jam_has_notes(trk[k].step))
++        return;
++    for (v = 0; v < 4u; v++)
++        if (jam_filled(p, v) && !memcmp(proj_slot[v].t[k].step, trk[k].step, sizeof trk[k].step)) {
++            jam_cur[p] = (int8_t)v;
++            return;
++        }
++}
++/* part p to variation v, now (audio ISR on a bar, or the UI stopped with the IRQ off) */
++static void jam_switch(uint32_t p, uint32_t v)
++{
++    uint32_t k = JAM_TRK[p];
++    jam_find(p);
++    if (jam_cur[p] == (int8_t)v)
++        return;
++    if (jam_cur[p] >= 0)
++        jam_store(p, (uint32_t)jam_cur[p]);             /* leaving: keep it */
++    if (jam_filled(p, v)) {
++        jam_capture(&jam_bak[p], k);                    /* (a line that was in no variation: UNDO has it) */
++        jam_put(&proj_slot[v].t[k], k);
++        if (jam_cur[p] >= 0)
++            jam_capture(&jam_bak[p], k);
++        jam_cur[p] = (int8_t)v;
++    } else {                                            /* empty: it starts as a copy of this line */
++        song.rec &= (uint8_t)~(1u << k);
++        jam_cur[p] = (int8_t)v;
++        jam_store(p, v);
++        jam_capture(&jam_bak[p], k);
++        ui.force = 1;
++    }
++    jam_bak_ok |= (uint8_t)(1u << p);
++}
++static void jam_block(uint32_t stopped)                 /* audio ISR */
++{
++    uint32_t p;
++    if (stopped) {                                      /* STOP: nothing stays queued */
++        jam_req[0] = jam_req[1] = -1;
++        return;
++    }
++    for (p = 0; p < JAM_PARTS; p++)
++        if (jam_req[p] >= 0) {
++            uint32_t v = (uint32_t)jam_req[p] & 3u;
++            jam_req[p] = -1;
++            jam_switch(p, v);
++        }
++}
++/* UNDO: the line back to how it was when picked; again: your changes back */
++static int jam_undo(uint32_t p)
++{
++    static proj_trk_t now;
++    uint32_t k = JAM_TRK[p];
++    if (!((jam_bak_ok >> p) & 1u))
++        return 0;
++    fm1_irq_off();
++    jam_capture(&now, k);
++    jam_put(&jam_bak[p], k);
++    jam_bak[p] = now;
++    fm1_irq_on();
++    return 1;
++}
++/* the SAVE layer's keys: white 1-4 bass A..D, 5-8 pad A..D, 9 undo bass, 10 undo pad */
++UI_SMALL static void jam_key(uint32_t w)
++{
++    uint32_t p = w < 8u ? w / 4u : w - 8u, v = w & 3u;
++    char b[10] = "BASS A";
++    if (arrangement_clock.running) {
++        ui_message("SONG PLAYS");
++        return;
++    }
++    song.sel = JAM_TRK[p];                              /* the keys and REC now belong to this part */
++    ui.force = 1;
++    if (w >= 8u) {
++        ui_message(jam_undo(p) ? (p ? "PAD: UNDO" : "BASS: UNDO") : "NOTHING TO UNDO");
++        return;
++    }
++    str_cpy(b, p ? "PAD " : "BASS ", sizeof b);
++    b[str_len(b) + 1u] = 0;
++    b[str_len(b)] = (char)('A' + v);
++    fm1_irq_off();
++    jam_hook = jam_block;
++    jam_find(p);
++    if (song.playing) {
++        jam_req[p] = jam_cur[p] == (int8_t)v ? -1 : (int8_t)v;      /* (the one playing: cancels a queue) */
++        fm1_irq_on();
++        ui_say("NEXT: ", b);
++    } else {
++        jam_req[p] = -1;
++        jam_switch(p, v);
++        fm1_irq_on();
++        ui_say("NOW: ", b);
++    }
++}
++
++/* NEW (hold SAVE + white key 15): every bass and pad variation emptied, the sounds kept. Again, with
++ * nothing recorded since: they come back. (In .bss: the pool is nearly full) */
++static proj_trk_t jam_old[5][JAM_PARTS];    /* sections A..D, and [4] the lines on the tracks */
++static uint8_t jam_old_ok;                  /* bit per entry held */
++static int8_t jam_old_cur[JAM_PARTS];
++static void jam_empty(proj_trk_t *s)
++{
++    uint32_t i;
++    memset(s->step, 0, sizeof s->step);
++    memset(s->mf, 0, sizeof s->mf);
++    for (i = 0; i < NLOCK; i++) {
++        s->lock[i].step = LOCK_FREE;
++        s->lock[i].param = 0;
++        s->lock[i].val = 0;
++    }
++}
++static int jam_all_empty(void)
++{
++    uint32_t p, v;
++    for (p = 0; p < JAM_PARTS; p++) {
++        if (jam_has_notes(trk[JAM_TRK[p]].step))
++            return 0;
++        for (v = 0; v < 4u; v++)
++            if (jam_filled(p, v))
++                return 0;
++    }
++    return 1;
++}
++/* 1: emptied; 2: brought back */
++static int jam_new(void)
++{
++    static proj_trk_t line;
++    uint32_t p, v;
++    int back = jam_old_ok && jam_all_empty();
++    fm1_irq_off();
++    jam_hook = jam_block;
++    for (v = 0; v < 4u; v++) {
++        project_t *q = &proj_slot[v];
++        if (back ? !((jam_old_ok >> v) & 1u) : !proj_ok(q))
++            continue;
++        if (!proj_ok(q))
++            continue;
++        for (p = 0; p < JAM_PARTS; p++) {
++            proj_trk_t *s = &q->t[JAM_TRK[p]];
++            if (back) {
++                *s = jam_old[v][p];
++            } else {
++                jam_old[v][p] = *s;
++                jam_empty(s);
++            }
++        }
++        q->sum = proj_sum(q);
++        sec_dirty |= (uint8_t)(1u << v);
++    }
++    if (!back) {
++        jam_old_ok = 0x10u;
++        for (v = 0; v < 4u; v++)
++            if (proj_ok(&proj_slot[v]))
++                jam_old_ok |= (uint8_t)(1u << v);
++    }
++    for (p = 0; p < JAM_PARTS; p++) {
++        uint32_t k = JAM_TRK[p];
++        if (back) {
++            jam_put(&jam_old[4][p], k);
++            jam_cur[p] = jam_old_cur[p];
++        } else {
++            jam_capture(&jam_old[4][p], k);
++            jam_old_cur[p] = jam_cur[p];
++            line = jam_old[4][p];
++            jam_empty(&line);
++            jam_put(&line, k);
++            jam_cur[p] = 0;                             /* a fresh start: on bass A and pad A */
++        }
++        jam_req[p] = -1;
++    }
++    jam_bak_ok = 0;
++    if (back)
++        jam_old_ok = 0;
++    fm1_irq_on();
++    return back ? 2 : 1;
++}
++/* the key held long enough? (once a frame) */
++#define JAM_NEW_MS 1500u
++static uint32_t jam_new_t;
++static uint8_t jam_new_key;
++static void jam_new_press(uint32_t key)
++{
++    if (arrangement_clock.running) {
++        ui_message("SONG PLAYS");
++        return;
++    }
++    jam_new_key = (uint8_t)key;
++    jam_new_t = fm1_ms | 1u;
++    ui_message("KEEP HOLDING");
++}
++static void jam_new_poll(void)
++{
++    if (!jam_new_t)
++        return;
++    if (!((fm1_in.notes >> jam_new_key) & 1u)) {
++        jam_new_t = 0;
++        ui_message("NOT CLEARED");
++    } else if (fm1_ms - (jam_new_t & ~1u) >= JAM_NEW_MS) {
++        jam_new_t = 0;
++        ui_message(jam_new() == 2 ? "BROUGHT BACK" : "NEW SONG");
++        ui.force = 1;
++    }
++}
+diff --git a/firmware/src/project.c b/firmware/src/project.c
+index 2a893d7..d0f2a14 100644
+--- a/firmware/src/project.c
++++ b/firmware/src/project.c
+@@ -483,6 +483,62 @@ UI_SMALL static void proj_capture(project_t *p)        /* what is playing now, a
+     p->sum = proj_sum(p);
+ }
+ 
++/* one stored track onto track k (hold27: saved by 2.7 or later, KBD HOLD kept) */
++static void proj_apply_track(const proj_trk_t *s, uint32_t k, int hold27)
++{
++    uint32_t i;
++    track_t *t = &trk[k];
++    uint32_t e = k < NPART ? s->engine % NENGINES : 0u;
++    t->eng_req = (uint8_t)e;
++    t->user = 0;                                    /* (no user preset slot is saved) */
++    t->lk_n = 0;                                    /* (the locks in force: the values come from the project) */
++    for (i = 0; i < P_COUNT; i++) {                 /* every value back inside its range */
++        const param_desc_t *d = k == TRK_DRUM && i == P_E0 ? &DRUM_KIT_DESC :   /* the drum kit */
++                                i >= P_E0 && i <= P_E7 ? &ENGINES[e]->edit[i - P_E0] : &TP[i];
++        t->p[i] = (int16_t)clamp(pt_get(s, i), d->min, d->max);
++    }
++    if (!hold27 && !t->p[P_AMODE])
++        t->p[P_AHOLD] = 0;                          /* (2.7) saved before 2.7: HOLD with the arp OFF did nothing then; it
++                                                     * is KBD HOLD now, so it starts OFF (no note held by surprise) */
++    t->preset = (uint8_t)(ENGINES[e]->npresets ? (s->preset == 0xFFu ? 0u : s->preset) % ENGINES[e]->npresets : 0u);
++    memcpy(t->step, s->step, sizeof t->step);
++    memset(t->fill, 0, sizeof t->fill);
++    for (i = 0; i < NSTEP; i++) {                   /* the nudges and conditions (3 means normal: 0) */
++        uint32_t c = pt_fill(s, i);
++        t->micro[i] = (int8_t)clamp(pt_micro(s, i), MICRO_MIN, MICRO_MAX);
++        if (c != 3u)
++            t->fill[i / 4u] |= (uint8_t)(c << (2u * (i % 4u)));
++    }
++    for (i = 0; i < NLOCK; i++) {
++        const plock_t *l = &s->lock[i];
++        uint32_t id = l->param;
++        if (l->step < NSTEP && id < P_COUNT && p_lockable(id)) {
++            const param_desc_t *d = k == TRK_DRUM && id == P_E0 ? &DRUM_KIT_DESC :
++                                    id >= P_E0 && id <= P_E7 ? &ENGINES[e]->edit[id - P_E0] : &TP[id];
++            t->lock[i].step = l->step;
++            t->lock[i].param = (uint8_t)id;
++            t->lock[i].val = (int16_t)clamp(l->val, d->min, d->max);
++        } else {
++            t->lock[i].step = LOCK_FREE;            /* no such step or parameter: the slot is free */
++            t->lock[i].param = 0;
++            t->lock[i].val = 0;
++        }
++    }
++    if (k != TRK_DRUM)
++        for (i = 0; i < NSTEP; i++) {
++            step_t *st = &t->step[i];
++            uint32_t j;
++            if (st->n > 4u)
++                st->n = 4;
++            if (st->time > ST_REST)
++                st->time = ST_REST;
++            st->vel &= 127u;                    /* (after 2.8.3: past 127 from a file, up to twice as loud) */
++            for (j = 0; j < 4u; j++)
++                st->note[j] &= 127u;
++        }
++    fm6_track_loaded(t);                            /* FM6: the project keeps PTCH, not the patch: its slot's */
++}
++
+ /* a project's tracks (and its globals, all: a load; or only the drum level / reverb / delay: a song
+  * section) into the working one, every value back inside its range. The audio ISR must not run
+  * meanwhile (the song sections: called from it; a load: IRQ off) */
+@@ -498,59 +554,8 @@ static void proj_apply(const project_t *p, int all)
+     song.g[G_DRDLY] = (int16_t)clamp(p->drdly, GP[G_DRDLY].min, GP[G_DRDLY].max);   /* (a load and a section, as REV) */
+     proj_tx_get(p);                                     /* GLO > TEXTURE (2.6): a load and a section */
+     drum_tw_get(p);                                     /* (2.7) the drum sounds' TUNE and DECAY: a load and a section */
+-    for (k = 0; k < NTRK; k++) {
+-        track_t *t = &trk[k];
+-        const proj_trk_t *s = &p->t[k];
+-        uint32_t e = k < NPART ? s->engine % NENGINES : 0u;
+-        t->eng_req = (uint8_t)e;
+-        t->user = 0;                                    /* (no user preset slot is saved) */
+-        t->lk_n = 0;                                    /* (the locks in force: the values come from the project) */
+-        for (i = 0; i < P_COUNT; i++) {                 /* every value back inside its range */
+-            const param_desc_t *d = k == TRK_DRUM && i == P_E0 ? &DRUM_KIT_DESC :   /* the drum kit */
+-                                    i >= P_E0 && i <= P_E7 ? &ENGINES[e]->edit[i - P_E0] : &TP[i];
+-            t->p[i] = (int16_t)clamp(pt_get(s, i), d->min, d->max);
+-        }
+-        if (!(p->rsv[0] & 0x40u) && !t->p[P_AMODE])
+-            t->p[P_AHOLD] = 0;                          /* (2.7) saved before 2.7: HOLD with the arp OFF did nothing then; it
+-                                                         * is KBD HOLD now, so it starts OFF (no note held by surprise) */
+-        t->preset = (uint8_t)(ENGINES[e]->npresets ? (s->preset == 0xFFu ? 0u : s->preset) % ENGINES[e]->npresets : 0u);
+-        memcpy(t->step, s->step, sizeof t->step);
+-        memset(t->fill, 0, sizeof t->fill);
+-        for (i = 0; i < NSTEP; i++) {                   /* the nudges and conditions (3 means normal: 0) */
+-            uint32_t c = pt_fill(s, i);
+-            t->micro[i] = (int8_t)clamp(pt_micro(s, i), MICRO_MIN, MICRO_MAX);
+-            if (c != 3u)
+-                t->fill[i / 4u] |= (uint8_t)(c << (2u * (i % 4u)));
+-        }
+-        for (i = 0; i < NLOCK; i++) {
+-            const plock_t *l = &s->lock[i];
+-            uint32_t id = l->param;
+-            if (l->step < NSTEP && id < P_COUNT && p_lockable(id)) {
+-                const param_desc_t *d = k == TRK_DRUM && id == P_E0 ? &DRUM_KIT_DESC :
+-                                        id >= P_E0 && id <= P_E7 ? &ENGINES[e]->edit[id - P_E0] : &TP[id];
+-                t->lock[i].step = l->step;
+-                t->lock[i].param = (uint8_t)id;
+-                t->lock[i].val = (int16_t)clamp(l->val, d->min, d->max);
+-            } else {
+-                t->lock[i].step = LOCK_FREE;            /* no such step or parameter: the slot is free */
+-                t->lock[i].param = 0;
+-                t->lock[i].val = 0;
+-            }
+-        }
+-        if (k != TRK_DRUM)
+-            for (i = 0; i < NSTEP; i++) {
+-                step_t *st = &t->step[i];
+-                uint32_t j;
+-                if (st->n > 4u)
+-                    st->n = 4;
+-                if (st->time > ST_REST)
+-                    st->time = ST_REST;
+-                st->vel &= 127u;                    /* (after 2.8.3: past 127 from a file, up to twice as loud) */
+-                for (j = 0; j < 4u; j++)
+-                    st->note[j] &= 127u;
+-            }
+-        fm6_track_loaded(t);                            /* FM6: the project keeps PTCH, not the patch: its slot's */
+-    }
++    for (k = 0; k < NTRK; k++)
++        proj_apply_track(&p->t[k], k, (p->rsv[0] & 0x40u) != 0);
+ }
+ 
+ #ifndef PROJ_HOST
+@@ -558,6 +563,9 @@ static void proj_apply(const project_t *p, int all)
+ #include "arranger_scene.c"
+ #endif
+ static uint8_t sec_dirty, song_dirty;           /* live sections / the song: in RAM, not yet in flash */
++#if FELUCCA_ARRANGER
++#include "jam.c"
++#endif
+ #if FELUCCA_FLASH
+ /* slot from flash into RAM (format 5, or an old one converted) */
+ static union {
+@@ -653,6 +661,9 @@ UI_SMALL static void project_apply(const project_t *p)
+     transport_req = 2;
+     panic_req = (1u << NTRK) - 1u;
+     drum_mute = 0;                                      /* (the live mutes: a performance's, not the project's) */
++#if FELUCCA_ARRANGER
++    jam_forget();
++#endif
+     for (k = 0; k < NTRK; k++)
+         ex_off[k] = 0;                                  /* (2.7.1) MIDI EXPRESSION: full again, as after CC 121 */
+     fm1_irq_off();                                      /* the audio ISR must not see half a project */
+diff --git a/firmware/src/punch.c b/firmware/src/punch.c
+index 4149e17..ed49180 100644
+--- a/firmware/src/punch.c
++++ b/firmware/src/punch.c
+@@ -16,7 +16,7 @@ enum { PX_LOOP4, PX_LOOP8, PX_LOOP16, PX_LOOP32, PX_STUT, PX_REV, PX_STOP, PX_HA
+        PX_KLOW, PX_KMID, PX_KHIGH, PX_RWD, PX_OCT, PX_FLANGE, PX_PAN, PX_FREEZE, PX_LOOP8T, PX_MONO, PX_FADE };
+ static const char *const PUNCH_NAME[PUNCH_NFX] = {
+     "LOOP 4", "LOOP 8", "LOOP 16", "LOOP 32", "STUTTER", "REVERSE", "STOP", "HALF",
+-    "LOW", "HIGH", "PHONE", "CRUSH", "ALIAS", "GATE", "ECHO", "WOBBLE",
++    "SWEEP", "HIGH", "PHONE", "CRUSH", "ALIAS", "GATE", "ECHO", "WOBBLE",
+     "KILL LOW", "KILL MID", "KILL HIGH", "REWIND", "OCT UP", "FLANGER", "AUTO-PAN", "FREEZE", "LOOP 8T", "MONO",
+     "FADE OUT"};
+ #define PX_OCT_W 2048u                    /* OCT UP: the window of its two read taps (46 ms) */
+@@ -273,8 +273,12 @@ static void punch_process(int32_t *l, int32_t *r, uint32_t n)
+         punch.gp = (song.playing ? clk_samples() : punch.t) % step;
+     {   /* filter sweeps: per block */
+         int32_t fx = punch.cur;
+-        if (fx == PX_LPF && punch.g > 0)
+-            punch.cut = punch.cut > (34 << 8) ? punch.cut - 96 : 34 << 8;   /* closes over ~1 s */
++        if (fx == PX_LPF && punch.g > 0) {              /* SWEEP: a bar closing, a bar opening, while held */
++            uint32_t half = 4u * beat_samples();
++            uint32_t pos = punch.t % (2u * half);
++            uint32_t tri = pos < half ? pos : 2u * half - pos;      /* 0 open .. half closed */
++            punch.cut = (127 << 8) - (int32_t)((uint64_t)tri * (93u << 8) / half);
++        }
+         if (fx == PX_HPF && punch.g > 0)
+             punch.cut = punch.cut > (88 << 8) ? punch.cut - 64 : 88 << 8;
+         if (fx >= PX_KLOW && fx <= PX_KHIGH) {
+diff --git a/firmware/src/rise.c b/firmware/src/rise.c
+new file mode 100644
+index 0000000..4d0a546
+--- /dev/null
++++ b/firmware/src/rise.c
+@@ -0,0 +1,116 @@
++/* SPDX-License-Identifier: GPL-3.0-only */
++/* RISE: SAVE + white key 11 (4 bars) or 12 (8 bars), HELD. SAVE may be let go: the key keeps it going.
++ * While held, a high-pass climbs over the whole mix and a reverse crash swells; at the full length it
++ * stays there. Letting the key go is the DROP: everything back at once. Audio part: core 0.
++ * GRIT: KNOB 1 on the JAM screen, the bass (track 1): drive into a soft clip and a resonant low-pass
++ * that opens as the knob goes up. 0 = off. Not saved. */
++#define RISE_HP_MAX 50                  /* djf_block's range: 1..63 */
++#define RISE_CRASH_AMP 20000            /* the crash at its top, Q15 */
++#define GRIT_T 9000                     /* the soft clip's level */
++enum { RISE_OFF, RISE_HELD, RISE_DROP };
++static volatile uint8_t rise_state;
++static uint8_t rise_bars, rise_key;     /* 4 or 8; the key held (fm1_in.notes) */
++static uint32_t rise_pos, rise_drop;    /* units held; units the DROP screen has left */
++static uint8_t grit_amt;                /* 0..100 */
++static struct {
++    djf_t hp;
++    int32_t a0, a1;                     /* the crash's level over this block */
++    int32_t lp, k, rnd;
++    uint32_t ph[6];
++} rise = {.rnd = 0x1234567};
++static struct { djf_t lp; int32_t dry[CTL]; } grit;
++
++static void rise_press(uint32_t key, uint32_t bars)     /* (UI) */
++{
++    rise_state = RISE_OFF;
++    rise_key = (uint8_t)key;
++    rise_bars = (uint8_t)bars;
++    rise_pos = 0;
++    rise_state = RISE_HELD;
++}
++static uint32_t rise_len(void) { return (uint32_t)rise_bars * 4u * BEAT_U; }
++
++static void rise_block(void)            /* once a block, before the units */
++{
++    uint32_t adv = CTL * (uint32_t)song.g[G_BPM];
++    int32_t amp = 0;
++    if (rise_state == RISE_HELD) {
++        if (!((fm1_in.notes >> rise_key) & 1u)) {       /* let go: the drop */
++            memset(&rise.hp, 0, sizeof rise.hp);
++            rise_drop = 2u * BEAT_U;
++            rise_state = rise_pos >= BEAT_U ? RISE_DROP : RISE_OFF;     /* (a tap: no drop screen) */
++        } else {
++            uint32_t len = rise_len();
++            int32_t p, p2;
++            rise_pos = len - rise_pos > adv ? rise_pos + adv : len;
++            p = (int32_t)(rise_pos / (len >> 15));
++            p = clamp(p, 0, 32767);
++            p2 = mulq15(p, p);
++            amp = mulq15((p2 + mulq15(p2, p)) >> 1, RISE_CRASH_AMP);
++            rise.k = 6000 + (p >> 1);                   /* brighter as it grows */
++        }
++    } else if (rise_state == RISE_DROP) {
++        if (rise_drop > adv)
++            rise_drop -= adv;
++        else
++            rise_state = RISE_OFF;
++    }
++    rise.a0 = rise.a1;
++    rise.a1 = amp;
++}
++
++/* the whole mix: the high-pass, then the crash on top (not filtered by it) */
++static void rise_master(int32_t *l, int32_t *r, uint32_t n)
++{
++    static const uint32_t INC[6] = {       /* a cymbal's six squares: 1.6 .. 6.4 kHz */
++        159900000u, 237200000u, 288000000u, 407300000u, 420700000u, 623300000u};
++    tsvf_t c;
++    uint32_t i, j;
++    int32_t v = 0;
++    if (rise_state == RISE_HELD)
++        v = 1 + (int32_t)(rise_pos / (rise_len() / (RISE_HP_MAX - 1)));
++    if (djf_block(&rise.hp, v, &c, 40)) {
++        tflt_run(&rise.hp, &c, l, n, 0);
++        tflt_run(&rise.hp, &c, r, n, 1);
++    }
++    if (!rise.a0 && !rise.a1)
++        return;
++    for (i = 0; i < n; i++) {
++        int32_t w = (int32_t)(noise32(&rise.rnd) >> 17) - 16384;
++        int32_t a = rise.a0 + (((rise.a1 - rise.a0) * (int32_t)i) >> CTL_LOG2), y;
++        for (j = 0; j < 6u; j++) {
++            rise.ph[j] += INC[j];
++            w += rise.ph[j] & 0x80000000u ? 2600 : -2600;
++        }
++        rise.lp += ((w - rise.lp) * (rise.k >> 1)) >> 14;
++        y = ((clamp(w - rise.lp, -32767, 32767) >> 1) * a) >> 14;
++        l[i] += y;
++        r[i] += y;
++    }
++}
++
++/* the bass track's samples, before its level and sends */
++static void grit_bass(int32_t *b, uint32_t n)
++{
++    int32_t g = grit_amt, v = 0, drive, w;
++    tsvf_t c;
++    uint32_t i;
++    if (g)
++        v = -(52 - g * 40 / 100);       /* the low-pass opens with the knob */
++    if (!g) {
++        grit.lp.mode = 0;
++        return;
++    }
++    drive = 256 + g * g * 256 * 9 / 10000;              /* Q8: 1x .. 10x */
++    w = g >= 20 ? 256 : g * 256 / 20;                   /* Q8: eases in over the first fifth */
++    for (i = 0; i < n; i++) {
++        int32_t x = (clamp(b[i], -240000, 240000) >> 4) * drive >> 4, m = x < 0 ? -x : x;
++        int32_t y = GRIT_T - GRIT_T * GRIT_T / (GRIT_T + m);
++        grit.dry[i] = b[i];
++        b[i] = x < 0 ? -y : y;
++    }
++    if (djf_block(&grit.lp, v, &c, 90))
++        tflt_run(&grit.lp, &c, b, n, 0);
++    for (i = 0; i < n; i++)
++        b[i] = grit.dry[i] + (((b[i] - grit.dry[i]) >> 4) * w >> 4);
++}
+diff --git a/firmware/src/seq.c b/firmware/src/seq.c
+index 379606c..fe4790d 100644
+--- a/firmware/src/seq.c
++++ b/firmware/src/seq.c
+@@ -2509,6 +2509,7 @@ static void srec_stop(void)
+     srec = 0;
+ }
+ static void seq_reset_tracks(uint32_t pos);
++static void (*jam_hook)(uint32_t stopped);          /* jam.c, set once a part was picked: on a new bar (0), on STOP (1) */
+ static void live_block(void)                       /* once a block while playing a loop (not the song) */
+ {
+     if ((clk_beat & 3u) || (clk_beat >> 2) == live_bar)
+@@ -2543,6 +2544,8 @@ static void live_block(void)                       /* once a block while playing
+                 srec_add(s);
+         }
+     }
++    if (jam_hook)
++        jam_hook(0);
+     if (srec == 1u && live_sec >= 0) {
+         srec = 2;
+         srec_n = 0;
+@@ -2619,6 +2622,8 @@ static void seq_stop(void)
+     if (song.playing)
+         srec_stop();                                /* SONG REC: the order played so far is the song */
+     live_req = -1;
++    if (jam_hook)
++        jam_hook(1);
+     chain_n = 0;
+ #endif
+     fill_held = 0;                                  /* STOP ends a fill, held or armed */
+diff --git a/firmware/src/ui_draw.c b/firmware/src/ui_draw.c
+index e2f712b..72f148c 100644
+--- a/firmware/src/ui_draw.c
++++ b/firmware/src/ui_draw.c
+@@ -1049,6 +1049,61 @@ UI_SMALL static void ui_timers(void)
+ static void vis_draw(void);                     /* ui_vis.c */
+ static int vis_shown(void);
+ static uint8_t vis_on, vis_shown_last, vis_name_t;   /* the visualiser (ui_vis.c): on, drawn last frame, its name's time */
++/* RISE's countdown (rise.c): over whatever page is up, unless a layer or the menu is */
++static uint8_t rise_shown;
++static uint32_t rise_sig;
++static void rise_digit(int32_t x, int32_t y, uint32_t d, uint16_t c)     /* a big 7-segment digit, 48 x 84 */
++{
++    static const uint8_t SEG[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F};
++    static const int8_t R[7][4] = {{0, 0, 48, 10}, {38, 0, 10, 47}, {38, 37, 10, 47}, {0, 74, 48, 10},
++                                   {0, 37, 10, 47}, {0, 0, 10, 47}, {0, 37, 48, 10}};
++    uint32_t i;
++    for (i = 0; i < 7u; i++)
++        if ((SEG[d % 10u] >> i) & 1u)
++            cv_rect(x + R[i][0], y + R[i][1], R[i][2], R[i][3], c);
++}
++static void rise_centre(int32_t y, const char *s, uint16_t c)
++{
++    cv_text(120 - text_w(&FONT_L, s) / 2, y, &FONT_L, s, c);
++}
++UI_SMALL static void rise_screen_draw(void)
++{
++    uint32_t st = rise_state, total = (uint32_t)rise_bars * 4u, beats = rise_pos / BEAT_U, i, n, sig;
++    int drop = st == RISE_DROP, full = st == RISE_HELD && beats >= total;
++    int flash = full && ((fm1_ms / 120u) & 1u);
++    uint16_t bg = drop ? RGB(30, 204, 112) : flash ? TE_RED : C_BLACK;
++    uint16_t fg = drop || flash ? (uint16_t)0 : full ? TE_RED : C_WHITE;
++    sig = st * 10000u + beats * 10u + (uint32_t)flash + rise_bars * 1000u;
++    if (!rise_shown) {
++        rise_shown = 1;
++        rise_sig = ~sig;
++    }
++    if (sig == rise_sig && !ui.force)
++        return;
++    rise_sig = sig;
++    cv_begin(240, 124, bg);
++    rise_centre(2, drop ? "DROP" : full ? "LET GO!" : "build", fg);
++    if (!drop && !full) {
++        n = total - beats;                              /* beats left */
++        if (n >= 10u) {
++            rise_digit(66, 38, n / 10u, fg);
++            rise_digit(126, 38, n % 10u, fg);
++        } else {
++            rise_digit(96, 38, n, fg);
++        }
++    }
++    cv_blit(0, 0);
++    cv_begin(240, 116, bg);
++    if (!drop) {
++        rise_centre(8, full ? "drop when ready" : "beats", full ? fg : TE_G4);
++        for (i = 0; i < total; i++) {
++            int32_t w = 224 / (int32_t)total;
++            cv_rect(8 + (int32_t)i * w, 60, w - 2, 28, i < beats ? (flash ? (uint16_t)0 : C_WHITE) : TE_G2);
++        }
++    }
++    cv_blit(0, 124);
++}
++
+ UI_SMALL static void ui_draw(void)
+ {
+     ui.frame++;
+@@ -1086,6 +1141,18 @@ UI_SMALL static void ui_draw(void)
+     }
+     if (layer_shown) {                                  /* back to the page */
+         layer_shown = 0;
++        rise_shown = 0;
++        lcd_fill(0, 0, 240, 240, C_BLACK);
++        ui.force = 1;
++    }
++    if (rise_state != RISE_OFF && !ui.menu) {           /* the countdown */
++        rise_screen_draw();
++        ui_timers();
++        ui.force = 0;
++        return;
++    }
++    if (rise_shown) {                                   /* back to the page */
++        rise_shown = 0;
+         lcd_fill(0, 0, 240, 240, C_BLACK);
+         ui.force = 1;
+     }
+diff --git a/firmware/src/ui_input.c b/firmware/src/ui_input.c
+index b25fbbf..4922560 100644
+--- a/firmware/src/ui_input.c
++++ b/firmware/src/ui_input.c
+@@ -462,6 +462,9 @@ UI_SMALL static void step_edit(uint32_t slot, int32_t steps)
+ UI_SMALL static void project_new(void)
+ {
+     uint32_t i;
++#if FELUCCA_ARRANGER
++    jam_forget();
++#endif
+     transport_req = 2;
+     panic_req = (1u << NTRK) - 1u;
+     for (i = 0; i < NTRK; i++) {
+@@ -891,6 +894,9 @@ UI_SMALL static int layers_input(uint32_t note_edges, uint32_t *pressed, uint32_
+         ui.layer = (uint8_t)held;
+         ui.force = 1;
+     }
++#if FELUCCA_ARRANGER
++    jam_new_poll();                                       /* (the key may outlast its layer) */
++#endif
+     if (held == LY_PLAY && ly_lock != LY_PLAY) {
+         held = ly_lock;
+         used[held] = 1;
+diff --git a/firmware/src/ui_layers.c b/firmware/src/ui_layers.c
+index e629aa3..2d0fb2a 100644
+--- a/firmware/src/ui_layers.c
++++ b/firmware/src/ui_layers.c
+@@ -22,7 +22,18 @@
+  * GLO keys come to the UI through seq.c lk_q. HOLD: REC held clears the track, SAVE held saves the
+  * project (a ring fills; let go before and nothing happens). */
+ static const uint8_t LAYER_BTN[LY_COUNT] = {NB, B_FX, B_EDIT, B_ARP, B_SEQ, B_SCL, B_GLO, B_SAVE};
+-static const char *const LAYER_NAME[LY_COUNT] = {"", "punch", "erase", "roll", "steps", "key", "mix", "song"};
++#if FELUCCA_ARRANGER
++/* jam.c (included later, with project.c): what the screens use of it */
++static int8_t jam_cur[2];
++static volatile int8_t jam_req[2];
++static void jam_key(uint32_t w);
++static void jam_find(uint32_t p);
++static int jam_filled(uint32_t p, uint32_t v);
++static void jam_forget(void);
++static void jam_new_press(uint32_t key);
++static void jam_new_poll(void);
++#endif
++static const char *const LAYER_NAME[LY_COUNT] = {"", "punch", "erase", "roll", "steps", "key", "mix", "jam"};
+ static void section_store(uint32_t s);                  /* project.c */
+ static void section_load(uint32_t s);
+ static uint8_t sec_armed;                               /* store over a used section: the key again within 3 s */
+@@ -366,43 +377,15 @@ UI_SMALL static void layer_key(uint32_t layer, uint32_t k, uint32_t down)
+         ui_say("KEY ", N_NOTE[root]);
+         return;
+     }
+-    case LY_SONG: {                                     /* sections A..D: play, store; loop / song; SONG REC */
+-        char b[2] = {0, 0};
++    case LY_SONG: {                                     /* JAM: bass and pad variations; loop / song; SONG REC */
+         if (w < 0)
+             return;
+-        b[0] = (char)('A' + (w & 3));
+-        if (w < 4) {
+-            if (arrangement_clock.running) {
+-                ui_message("SONG PLAYS");
+-            } else if (!((arrangement_ready() >> w) & 1u)) {
+-                ui_say("EMPTY ", b);
+-            } else if (song.playing) {
+-                if (!chain_taps) {                          /* the first tap: as ever, and any chain stops */
+-                    fm1_irq_off();
+-                    chain_n = 0;
+-                    live_req = (int8_t)w;
+-                    fm1_irq_on();
+-                    ui_say("NEXT: ", b);
+-                } else {
+-                    ui.msg_t = 0;                           /* (the sub line shows the chain) */
+-                }
+-                if (chain_taps < CHAIN_MAX && (fm1_in.buttons & ly_bit[LY_SONG]))
+-                    chain_tap[chain_taps++] = (uint8_t)w;   /* (SAVE held: more taps make a chain) */
+-            } else {
+-                section_load((uint32_t)w);
+-                ui_say("LOADED ", b);
+-            }
+-        } else if (w < 8) {
+-            uint32_t s = (uint32_t)w - 4u;
+-            if (((arrangement_ready() >> s) & 1u) && !(sec_armed == s + 1u && fm1_ms - sec_armed_ms < 3000u)) {
+-                sec_armed = (uint8_t)(s + 1u);
+-                sec_armed_ms = fm1_ms;
+-                ui_say("AGAIN: ", b);
+-            } else {
+-                sec_armed = 0;
+-                section_store(s);
+-                ui_say("SAVED ", b);
+-            }
++        if (w < 10) {
++            jam_key((uint32_t)w);
++        } else if (w == 10 || w == 11) {
++            rise_press(k, w == 10 ? 4u : 8u);
++        } else if (w == 14) {
++            jam_new_press(k);
+         } else if (w == 12) {
+             if (srec) {
+                 ui_message("REC IS ON");
+@@ -500,6 +483,12 @@ UI_SMALL static void layer_knobs(uint32_t layer)
+         ui.hot_col = (uint8_t)k;
+         ui.hot_t = 40;
+         switch (layer) {
++        case LY_SONG:
++            if (k == 0u) {
++                grit_amt = (uint8_t)clamp(grit_amt + accel(EN_K1, s, 100), 0, 100);
++                ui.force = 1;
++            }
++            break;
+         case LY_FX:
+             if (k == 0u)
+                 song.g[G_FILT] = (int16_t)clamp(song.g[G_FILT] + accel(EN_K1, s, 127), -64, 63);
+@@ -728,7 +717,7 @@ UI_SMALL static void layer_screen_draw(void)
+                 sizeof sub);
+         for (i = 0; i < PUNCH_NFX; i++) {
+             static const char *const PSHORT[PUNCH_NFX] = {"loop 4", "loop 8", "loop16", "loop32", "stutt", "rev", "stop",
+-                                                          "half", "low", "high", "phone", "crush", "alias", "gate", "echo",
++                                                          "half", "sweep", "high", "phone", "crush", "alias", "gate", "echo",
+                                                           "wobble", "k low", "k mid", "k high", "rewind", "oct up", "flange",
+                                                           "pan", "freeze", "loop8t", "mono", "fade"};
+             int on = punch.req == (int8_t)i, black = i >= 16u;
+@@ -1006,22 +995,36 @@ UI_SMALL static void layer_screen_draw(void)
+         } else if (chain_taps >= 2u || chain_n) {
+             chain_sub(sub, sizeof sub);                 /* "chain A B B C" */
+         } else {
+-            str_cpy(sub, arrangement_enabled ? "song mode" : srec ? "rec armed" : "play  store", sizeof sub);
++            str_cpy(sub, arrangement_enabled ? "song mode" : srec ? "rec armed" : "bass   pad", sizeof sub);
+         }
+-        for (i = 0; i < 4u; i++) {                      /* (the chain's next entry framed as the one asked for) */
+-            int used = (ready >> i) & 1u, playing = live_sec == (int8_t)i && !arrangement_clock.running;
+-            int next = live_req == (int8_t)i ||
+-                       (chain_n && live_req < 0 && (chain_sec[((chain_i + 1u) % chain_n) % CHAIN_MAX] & 3u) == i);
+-            str_cpy(tl[i].lab, SL[i], 8);
+-            tl[i].bg = used ? (playing ? TE_COL[i] : TE_DIM[i]) : TE_G1;
++        jam_find(0);
++        jam_find(1);
++        for (i = 0; i < 8u; i++) {                      /* bass A..D, pad A..D: playing lit, next framed */
++            uint32_t p = i / 4u, j = i & 3u;
++            int playing = jam_cur[p] == (int8_t)j, used = playing || jam_filled(p, j);
++            str_cpy(tl[i].lab, p ? "pad A" : "bass A", 8);
++            tl[i].lab[p ? 4 : 5] = (char)('A' + j);
++            tl[i].bg = playing ? TE_COL[j] : used ? TE_DIM[j] : TE_G1;
+             tl[i].fg = used ? C_BLACK : TE_G3;
+-            tl[i].top = next ? C_WHITE : 0;
+-            str_cpy(tl[4 + i].lab, "save A", 8);
+-            tl[4 + i].lab[5] = (char)('A' + i);
+-            tl[4 + i].bg = sec_armed == i + 1u ? TE_RED : TE_G1;
+-            tl[4 + i].fg = sec_armed == i + 1u ? C_BLACK : TE_G4;
+-            tl[4 + i].top = TE_DIM[i];
++            tl[i].top = jam_req[p] == (int8_t)j ? C_WHITE : 0;
++        }
++        str_cpy(tl[8].lab, "undo b", 8);
++        str_cpy(tl[9].lab, "undo p", 8);
++        tl[8].bg = tl[9].bg = TE_G1;
++        tl[8].fg = tl[9].fg = TE_G4;
++        str_cpy(tl[10].lab, "rise 4", 8);
++        str_cpy(tl[11].lab, "rise 8", 8);
++        for (i = 10; i < 12u; i++) {
++            int on = rise_state == RISE_HELD && rise_bars == (i == 10u ? 4u : 8u);
++            tl[i].bg = on ? TE_RED : TE_G2;
++            tl[i].fg = on ? C_BLACK : C_WHITE;
+         }
++        str_cpy(tl[14].lab, "new", 8);
++        tl[14].bg = TE_G2;
++        tl[14].fg = C_WHITE;
++        lab[0] = "grit";
++        fmt_int(v[0], grit_amt);
++        ratio[0] = grit_amt * 10;
+         str_cpy(tl[12].lab, arrangement_enabled ? "song" : "loop", 8);
+         tl[12].bg = arrangement_enabled ? C_WHITE : TE_G2;
+         tl[12].fg = arrangement_enabled ? C_BLACK : C_WHITE;
